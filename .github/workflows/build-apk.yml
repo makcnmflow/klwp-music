@@ -1,0 +1,87 @@
+name: Build Encrypted APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'payload/source.tar.gz.enc'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-encrypted-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Decrypt & Build Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout payload
+        uses: actions/checkout@v4
+
+      - name: Verify secrets
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for v in SRC_KEY KEYSTORE STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing secret $v"
+              exit 1
+            fi
+          done
+
+      - name: Decrypt source into runner temp
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in payload/source.tar.gz.enc -pass env:SRC_KEY | tar -xzf - -C "$RUNNER_TEMP/src"
+          chmod +x "$RUNNER_TEMP/src/gradlew"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode keystore
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.p12"
+
+      - name: Build signed release APK
+        working-directory: ${{ runner.temp }}/src
+        env:
+          DOWNTIFY_KEYSTORE_FILE: ${{ runner.temp }}/release.p12
+          DOWNTIFY_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          DOWNTIFY_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          DOWNTIFY_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Encrypt APK artifact
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        run: |
+          apk="$RUNNER_TEMP/src/app/build/outputs/apk/release/app-release.apk"
+          ls -lh "$apk"
+          mkdir -p "$RUNNER_TEMP/out"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$apk" -out "$RUNNER_TEMP/out/klwp-music-release.apk.enc" -pass env:SRC_KEY
+          sha256sum "$apk" > "$RUNNER_TEMP/out/apk.sha256"
+
+      - name: Upload encrypted APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: klwp-music-apk-enc
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+
+      - name: Cleanup sensitive files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/out"
