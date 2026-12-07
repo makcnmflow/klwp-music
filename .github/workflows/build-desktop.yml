@@ -1,0 +1,113 @@
+name: Build Encrypted Desktop
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'payload/desktop-source.tar.gz.enc'
+      - '.github/workflows/build-desktop.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-encrypted-desktop
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Decrypt & Build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            os_tag: windows
+          - platform: ubuntu-22.04
+            os_tag: linux
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout payload
+        uses: actions/checkout@v4
+
+      - name: Verify SRC_KEY secret
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        run: |
+          if [ -z "$SRC_KEY" ]; then
+            echo "::error::Missing secret SRC_KEY"
+            exit 1
+          fi
+        shell: bash
+
+      - name: Decrypt source into runner temp
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          SRC_ENC="$PWD/payload/desktop-source.tar.gz.enc"
+          cd "$RUNNER_TEMP/src"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in "$SRC_ENC" -pass env:SRC_KEY | tar -xzf -
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ runner.temp }}/src/src-tauri
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install and build frontend
+        working-directory: ${{ runner.temp }}/src/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Generate RGBA Tauri icons
+        working-directory: ${{ runner.temp }}/src
+        run: npx --yes @tauri-apps/cli@2 icon frontend/public/512.png
+
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: ${{ runner.temp }}/src
+
+      - name: Pack & encrypt desktop artifacts
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/stage" "$RUNNER_TEMP/out"
+          find "$RUNNER_TEMP/src/src-tauri/target/release/bundle" -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.AppImage' -o -name '*.deb' \) -exec cp {} "$RUNNER_TEMP/stage/" \; || true
+          if [ -f "$RUNNER_TEMP/src/src-tauri/target/release/downtify-desktop" ]; then
+            cp "$RUNNER_TEMP/src/src-tauri/target/release/downtify-desktop" "$RUNNER_TEMP/stage/"
+          fi
+          ls -lh "$RUNNER_TEMP/stage"
+          OUT_ENC="$RUNNER_TEMP/out/klwp-music-desktop-${{ matrix.os_tag }}.tar.gz.enc"
+          cd "$RUNNER_TEMP/stage"
+          tar -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -out "$OUT_ENC" -pass env:SRC_KEY
+
+      - name: Upload encrypted artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: klwp-music-desktop-${{ matrix.os_tag }}-enc
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+
+      - name: Cleanup sensitive files
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/stage" "$RUNNER_TEMP/out"
